@@ -1,4 +1,4 @@
--- llm-router v0.2 SQLite schema
+-- llm-router SQLite schema
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     provider_id TEXT NOT NULL,
     model TEXT NOT NULL,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0,
@@ -41,6 +42,8 @@ CREATE TABLE IF NOT EXISTS usage_events (
     price_version TEXT,
     input_price_per_1m_usd REAL,
     output_price_per_1m_usd REAL,
+    cached_input_price_per_1m_usd REAL,
+    input_cost_usd REAL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (api_key_id) REFERENCES api_keys(id)
 );
@@ -50,6 +53,7 @@ CREATE TABLE IF NOT EXISTS model_prices (
     model TEXT PRIMARY KEY,
     input_per_1m_usd REAL NOT NULL DEFAULT 0,
     output_per_1m_usd REAL NOT NULL DEFAULT 0,
+    cached_input_per_1m_usd REAL,
     version TEXT NOT NULL DEFAULT 'v1',
     effective_from TEXT NOT NULL DEFAULT '1970-01-01T00:00:00+00:00'
 );
@@ -60,6 +64,7 @@ CREATE TABLE IF NOT EXISTS model_price_history (
     model TEXT NOT NULL,
     input_per_1m_usd REAL NOT NULL DEFAULT 0,
     output_per_1m_usd REAL NOT NULL DEFAULT 0,
+    cached_input_per_1m_usd REAL,
     version TEXT NOT NULL,
     effective_from TEXT NOT NULL,
     UNIQUE(model, version, effective_from)

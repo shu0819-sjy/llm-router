@@ -41,7 +41,12 @@ def test_parse_usage_from_sse_chunk() -> None:
         b'"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n'
     )
     usage = parse_usage_from_sse_chunk(chunk)
-    assert usage == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    assert usage == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "cached_tokens": 0,
+    }
     assert parse_usage_from_sse_chunk(b"data: [DONE]\n\n") is None
 
 
@@ -115,9 +120,11 @@ class _UsageStreamingProvider(FakeProvider):
         yield b'data: {"id":"chatcmpl-u","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n'
         yield (
             b'data: {"id":"chatcmpl-u","object":"chat.completion.chunk","choices":[],'
-            b'"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}\n\n'
+            b'"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9,'
+            b'"prompt_tokens_details":{"cached_'
         )
-        yield b"data: [DONE]\n\n"
+        yield b'tokens":3}}}\n\ndata: [DO'
+        yield b"NE]\n\n"
 
 
 @pytest.mark.asyncio
@@ -210,7 +217,7 @@ def test_http_stream_records_actual_usage(test_settings) -> None:
         conn = sqlite3.connect(test_settings.db_path)
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT prompt_tokens, completion_tokens, accounting_status, status "
+            "SELECT prompt_tokens, completion_tokens, cached_tokens, total_tokens, accounting_status, status "
             "FROM usage_events ORDER BY id DESC LIMIT 1"
         ).fetchone()
         conn.close()
@@ -218,6 +225,8 @@ def test_http_stream_records_actual_usage(test_settings) -> None:
         assert row["accounting_status"] == "actual"
         assert row["prompt_tokens"] == 7
         assert row["completion_tokens"] == 2
+        assert row["cached_tokens"] == 3
+        assert row["total_tokens"] == 9
         assert row["status"] == "ok"
 
 

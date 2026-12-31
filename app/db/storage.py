@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from app.db.cost import PriceQuote, estimate_cost
+from app.db.cost import PriceQuote, bill_usage, usage_rates
 
 
 def _utc_now_iso() -> str:
@@ -67,6 +67,7 @@ class PriceStore(Protocol):
         input_per_1m_usd: float,
         output_per_1m_usd: float,
         *,
+        cached_input_per_1m_usd: float | None = None,
         version: str | None = None,
         effective_from: str | None = None,
     ) -> PriceQuote: ...
@@ -86,6 +87,7 @@ class UsageStore(Protocol):
         model: str,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        cached_tokens: int = 0,
         latency_ms: int = 0,
         status: str = "ok",
         request_id: str | None = None,
@@ -211,6 +213,7 @@ class InMemoryStorage:
         input_per_1m_usd: float,
         output_per_1m_usd: float,
         *,
+        cached_input_per_1m_usd: float | None = None,
         version: str | None = None,
         effective_from: str | None = None,
     ) -> PriceQuote:
@@ -228,6 +231,7 @@ class InMemoryStorage:
             model=model,
             input_per_1m_usd=float(input_per_1m_usd),
             output_per_1m_usd=float(output_per_1m_usd),
+            cached_input_per_1m_usd=cached_input_per_1m_usd,
             version=version,
             effective_from=effective_from or _utc_now_iso(),
         )
@@ -248,32 +252,20 @@ class InMemoryStorage:
         model: str,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        cached_tokens: int = 0,
         latency_ms: int = 0,
         status: str = "ok",
         request_id: str | None = None,
         accounting_status: str = "actual",
         ttfb_ms: int | None = None,
     ) -> dict[str, Any]:
-        quote = await self.get_price(model)
-        if quote:
-            cost = estimate_cost(
-                prompt_tokens,
-                completion_tokens,
-                quote.input_per_1m_usd,
-                quote.output_per_1m_usd,
-            )
-            price_version = quote.version
-            in_price = quote.input_per_1m_usd
-            out_price = quote.output_per_1m_usd
-        else:
-            cost = 0.0
-            price_version = None
-            in_price = None
-            out_price = None
-        # Unavailable accounting: do not invent token-based cost
-        if accounting_status == "unavailable":
-            cost = 0.0
-        total = int(prompt_tokens) + int(completion_tokens)
+        billing = bill_usage(
+            await self.get_price(model),
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            available=accounting_status != "unavailable",
+        )
         rid = request_id or f"req_{uuid.uuid4().hex[:16]}"
         self._event_seq += 1
         row = {
@@ -281,18 +273,15 @@ class InMemoryStorage:
             "api_key_id": api_key_id,
             "provider_id": provider_id,
             "model": model,
-            "prompt_tokens": int(prompt_tokens),
-            "completion_tokens": int(completion_tokens),
-            "total_tokens": total,
-            "cost_usd": float(cost),
+            **billing,
+            **usage_rates(
+                billing["prompt_tokens"], billing["cached_tokens"], billing["input_cost_usd"]
+            ),
             "latency_ms": int(latency_ms),
             "ttfb_ms": int(ttfb_ms) if ttfb_ms is not None else None,
             "status": status,
             "request_id": rid,
             "accounting_status": accounting_status,
-            "price_version": price_version,
-            "input_price_per_1m_usd": in_price,
-            "output_price_per_1m_usd": out_price,
             "created_at": _utc_now_iso(),
         }
         self._events.append(row)

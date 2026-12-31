@@ -105,7 +105,12 @@ class ClaudeProvider(Provider):
             "tool_use": "tool_calls",
         }.get(stop_reason, "stop")
         usage_in = data.get("usage") or {}
-        prompt_tokens = int(usage_in.get("input_tokens") or 0)
+        cache_read_tokens = int(usage_in.get("cache_read_input_tokens") or 0)
+        cache_write_tokens = int(usage_in.get("cache_creation_input_tokens") or 0)
+        # Anthropic excludes cache reads and writes from input_tokens.
+        prompt_tokens = (
+            int(usage_in.get("input_tokens") or 0) + cache_read_tokens + cache_write_tokens
+        )
         completion_tokens = int(usage_in.get("output_tokens") or 0)
         return {
             "id": f"chatcmpl-{data.get('id', uuid.uuid4().hex[:24])}",
@@ -123,6 +128,7 @@ class ClaudeProvider(Provider):
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
+                "prompt_tokens_details": {"cached_tokens": cache_read_tokens},
             },
         }
 

@@ -116,7 +116,6 @@ async def test_ledger_retry_exhausted_raises(tmp_path) -> None:
     db = Database(str(tmp_path / "fail.db"))
     await db.connect()
     ledger = UsageLedger(db, write_retries=3, retry_base_delay_s=0.0)
-    assert await ledger._has_ttfb_column() is True
 
     async def always_locked(sql: str, params: Any = ()) -> Any:
         raise sqlite3.OperationalError("database is locked")

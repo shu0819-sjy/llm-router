@@ -90,8 +90,13 @@ class Database:
         assert self._conn is not None
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
         await self._conn.executescript(sql)
-        await self._conn.commit()
-        await self._migrate_columns()
+        await self._conn.execute("BEGIN")
+        try:
+            await self._migrate_columns()
+            await self._conn.commit()
+        except Exception:
+            await self._conn.rollback()
+            raise
         await self.seed_prices()
         await self._backfill_price_history()
 
@@ -99,7 +104,8 @@ class Database:
         """将旧库仅存的当前价格补为首个可查询历史版本。"""
         rows = await self.fetchall(
             """
-            SELECT model, input_per_1m_usd, output_per_1m_usd, version, effective_from
+            SELECT model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                   version, effective_from
             FROM model_prices
             """
         )
@@ -107,13 +113,15 @@ class Database:
             await self.execute(
                 """
                 INSERT OR IGNORE INTO model_price_history(
-                    model, input_per_1m_usd, output_per_1m_usd, version, effective_from
-                ) VALUES (?, ?, ?, ?, ?)
+                    model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                    version, effective_from
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(row["model"]),
                     float(row["input_per_1m_usd"]),
                     float(row["output_per_1m_usd"]),
+                    row["cached_input_per_1m_usd"],
                     str(row["version"] or "v1"),
                     str(row["effective_from"] or "1970-01-01T00:00:00+00:00"),
                 ),
@@ -134,19 +142,38 @@ class Database:
             ("price_version", "TEXT"),
             ("input_price_per_1m_usd", "REAL"),
             ("output_price_per_1m_usd", "REAL"),
+            ("cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cached_input_price_per_1m_usd", "REAL"),
+            ("input_cost_usd", "REAL"),
             # Stream time-to-first-byte; additive for v0.2 → v0.3 databases.
             ("ttfb_ms", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in usage_cols:
                 await self._conn.execute(f"ALTER TABLE usage_events ADD COLUMN {col} {ddl}")
 
+        if "input_cost_usd" not in usage_cols:
+            # Old rows were billed at the ordinary input rate, regardless of caches.
+            await self._conn.execute(
+                """
+                UPDATE usage_events
+                SET input_cost_usd = prompt_tokens * input_price_per_1m_usd / 1000000.0
+                WHERE accounting_status != 'unavailable' AND input_price_per_1m_usd IS NOT NULL
+                """
+            )
+
         price_cols = await self._table_columns("model_prices")
         for col, ddl in (
             ("version", "TEXT NOT NULL DEFAULT 'v1'"),
             ("effective_from", "TEXT NOT NULL DEFAULT '1970-01-01T00:00:00+00:00'"),
+            ("cached_input_per_1m_usd", "REAL"),
         ):
             if col not in price_cols:
                 await self._conn.execute(f"ALTER TABLE model_prices ADD COLUMN {col} {ddl}")
+        history_cols = await self._table_columns("model_price_history")
+        if "cached_input_per_1m_usd" not in history_cols:
+            await self._conn.execute(
+                "ALTER TABLE model_price_history ADD COLUMN cached_input_per_1m_usd REAL"
+            )
 
         key_cols = await self._table_columns("api_keys")
         if "source" not in key_cols:
@@ -154,7 +181,6 @@ class Database:
             await self._conn.execute(
                 "ALTER TABLE api_keys ADD COLUMN source TEXT NOT NULL DEFAULT 'panel'"
             )
-        await self._conn.commit()
 
     async def seed_prices(self) -> None:
         assert self._conn is not None
@@ -170,7 +196,9 @@ class Database:
             )
         await self._conn.commit()
 
-    async def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> aiosqlite.Cursor:
+    async def execute(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | dict[str, Any] = ()
+    ) -> aiosqlite.Cursor:
         assert self._conn is not None
         cur = await self._conn.execute(sql, params)
         await self._conn.commit()
@@ -346,6 +374,11 @@ class Database:
             model=str(row["model"]),
             input_per_1m_usd=float(row["input_per_1m_usd"]),
             output_per_1m_usd=float(row["output_per_1m_usd"]),
+            cached_input_per_1m_usd=(
+                float(row["cached_input_per_1m_usd"])
+                if row["cached_input_per_1m_usd"] is not None
+                else None
+            ),
             version=str(row["version"] or "v1"),
             effective_from=str(row["effective_from"] or "1970-01-01T00:00:00+00:00"),
         )
@@ -355,7 +388,8 @@ class Database:
         if at is not None:
             row = await self.fetchone(
                 """
-                SELECT model, input_per_1m_usd, output_per_1m_usd, version, effective_from
+                SELECT model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                       version, effective_from
                 FROM model_price_history
                 WHERE model = ? AND effective_from <= ?
                 ORDER BY effective_from DESC, id DESC
@@ -368,7 +402,8 @@ class Database:
 
             rows = await self.fetchall(
                 """
-                SELECT model, input_per_1m_usd, output_per_1m_usd, version, effective_from
+                SELECT model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                       version, effective_from
                 FROM model_price_history
                 WHERE effective_from <= ?
                 ORDER BY effective_from DESC, id DESC
@@ -379,7 +414,8 @@ class Database:
 
         row = await self.fetchone(
             """
-            SELECT model, input_per_1m_usd, output_per_1m_usd, version, effective_from
+            SELECT model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                   version, effective_from
             FROM model_prices WHERE model = ?
             """,
             (model,),
@@ -387,7 +423,8 @@ class Database:
         if not row:
             rows = await self.fetchall(
                 """
-                SELECT model, input_per_1m_usd, output_per_1m_usd, version, effective_from
+                SELECT model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                       version, effective_from
                 FROM model_prices
                 """
             )
@@ -413,6 +450,7 @@ class Database:
         input_per_1m_usd: float,
         output_per_1m_usd: float,
         *,
+        cached_input_per_1m_usd: float | None = None,
         version: str | None = None,
         effective_from: str | None = None,
     ) -> PriceQuote:
@@ -431,6 +469,7 @@ class Database:
             model=model,
             input_per_1m_usd=float(input_per_1m_usd),
             output_per_1m_usd=float(output_per_1m_usd),
+            cached_input_per_1m_usd=cached_input_per_1m_usd,
             version=version,
             effective_from=eff,
         )
@@ -438,28 +477,20 @@ class Database:
         # second — utc_now_iso() drops microseconds so same-second retries collide.
         await self.execute(
             """
-            INSERT OR IGNORE INTO model_price_history(
-                model, input_per_1m_usd, output_per_1m_usd, version, effective_from
-            ) VALUES (?, ?, ?, ?, ?)
+            INSERT INTO model_price_history(
+                model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                version, effective_from
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(model, version, effective_from) DO UPDATE SET
+                input_per_1m_usd = excluded.input_per_1m_usd,
+                output_per_1m_usd = excluded.output_per_1m_usd,
+                cached_input_per_1m_usd = excluded.cached_input_per_1m_usd
             """,
             (
                 quote.model,
                 quote.input_per_1m_usd,
                 quote.output_per_1m_usd,
-                quote.version,
-                quote.effective_from,
-            ),
-        )
-        await self.execute(
-            """
-            UPDATE model_price_history
-            SET input_per_1m_usd = ?, output_per_1m_usd = ?
-            WHERE model = ? AND version = ? AND effective_from = ?
-            """,
-            (
-                quote.input_per_1m_usd,
-                quote.output_per_1m_usd,
-                quote.model,
+                quote.cached_input_per_1m_usd,
                 quote.version,
                 quote.effective_from,
             ),
@@ -467,11 +498,14 @@ class Database:
         if existing is None or quote.effective_from >= existing.effective_from:
             await self.execute(
                 """
-                INSERT INTO model_prices(model, input_per_1m_usd, output_per_1m_usd, version, effective_from)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO model_prices(
+                    model, input_per_1m_usd, output_per_1m_usd, cached_input_per_1m_usd,
+                    version, effective_from
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(model) DO UPDATE SET
                     input_per_1m_usd = excluded.input_per_1m_usd,
                     output_per_1m_usd = excluded.output_per_1m_usd,
+                    cached_input_per_1m_usd = excluded.cached_input_per_1m_usd,
                     version = excluded.version,
                     effective_from = excluded.effective_from
                 """,
@@ -479,6 +513,7 @@ class Database:
                     quote.model,
                     quote.input_per_1m_usd,
                     quote.output_per_1m_usd,
+                    quote.cached_input_per_1m_usd,
                     quote.version,
                     quote.effective_from,
                 ),

@@ -37,13 +37,11 @@ def test_per_key_isolation(fake_clock: FakeClock) -> None:
     limiter.allow("b")
 
 
-def test_http_429_with_retry_after(test_settings) -> None:
-    # Tiny bucket so second request trips 429
-    from app.ratelimit.token_bucket import TokenBucketLimiter
-
-    reg = ProviderRegistry([FakeProvider("deepseek", ["deepseek-"])])
+def test_http_429_with_retry_after(test_settings, fake_clock: FakeClock) -> None:
+    provider = FakeProvider("deepseek", ["deepseek-"])
+    reg = ProviderRegistry([provider])
     app = create_app(test_settings, registry=reg)
-    app.state.rate_limiter = TokenBucketLimiter(capacity=1, refill_per_s=0.01, cost_per_req=1)
+    app.state.rate_limiter = TokenBucketLimiter(capacity=1, refill_per_s=0.4, clock=fake_clock)
     app.state.key_router = KeyRouter(
         reg,
         settings=test_settings,
@@ -56,14 +54,25 @@ def test_http_429_with_retry_after(test_settings) -> None:
             json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "a"}]},
         )
         assert r1.status_code == 200
-        assert "X-RateLimit-Limit" in r1.headers
+        assert r1.headers["X-RateLimit-Limit"] == "1"
+        assert r1.headers["X-RateLimit-Remaining"] == "0"
         r2 = client.post(
             "/v1/chat/completions",
             headers={"Authorization": "Bearer sk-demo-key"},
             json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "b"}]},
         )
         assert r2.status_code == 429
-        assert "Retry-After" in r2.headers
+        assert r2.headers["Retry-After"] == "3"
+        assert r2.headers["X-RateLimit-Remaining"] == "0"
+        assert provider.calls == 1
         body = r2.json()
         err = body.get("error") or (body.get("detail") or {}).get("error") or {}
         assert err.get("code") == "rate_limit_exceeded"
+        fake_clock.advance(2.5)
+        retry = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-demo-key"},
+            json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "c"}]},
+        )
+        assert retry.status_code == 200
+        assert provider.calls == 2
