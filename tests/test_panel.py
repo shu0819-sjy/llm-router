@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -126,42 +127,55 @@ def test_usage_summary_endpoints(test_settings, monkeypatch) -> None:
     app = _app(test_settings, monkeypatch)
     headers = {"Authorization": f"Bearer {ADMIN}"}
     with TestClient(app) as client:
-        # seed a usage row via ledger after lifespan connect
-        import asyncio
+        empty = client.get("/panel/api/usage", headers=headers).json()["summary"]
+        assert empty["cache_hit_rate"] == 0.0
+        assert empty["effective_input_price_per_1m_usd"] == 0.0
 
-        async def _seed():
-            await app.state.ledger.record(
-                api_key_id=None,
-                provider_id="deepseek",
-                model="deepseek-chat",
-                prompt_tokens=10,
-                completion_tokens=5,
-                latency_ms=12,
-                status="ok",
-            )
+        async def seed_usage():
+            db = app.state.db
+            ledger = app.state.ledger
+            await db.set_price("priced-model", 2.0, 100.0, cached_input_per_1m_usd=1.0)
+            for provider, model, prompt, cached in [
+                ("deepseek", "priced-model", 100, 100),
+                ("deepseek", "priced-model", 300, 0),
+                ("openai", "no-price", 100, 50),
+            ]:
+                await ledger.record(
+                    api_key_id=None,
+                    provider_id=provider,
+                    model=model,
+                    prompt_tokens=prompt,
+                    completion_tokens=50,
+                    cached_tokens=cached,
+                )
 
-        # TestClient keeps loop; use anyio from sync via portal inside context
-        # Simplest: call DB through sync sqlite after posting a chat
-        chat = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": "Bearer sk-demo-key"},
-            json={
-                "model": "deepseek-chat",
-                "messages": [{"role": "user", "content": "hi"}],
-            },
-        )
-        assert chat.status_code == 200
+        assert client.portal is not None
+        client.portal.call(seed_usage)
 
         usage = client.get("/panel/api/usage", headers=headers)
         assert usage.status_code == 200
-        summary = usage.json()["summary"]
-        assert summary["requests"] >= 1
-        assert summary["total_tokens"] >= 0
-        assert "cost_usd" in summary
+        data = usage.json()
+        summary = data["summary"]
+        assert summary["requests"] == 3
+        assert summary["total_tokens"] == 650
+        assert summary["cached_tokens"] == 150
+        assert summary["cache_hit_rate"] == pytest.approx(150 / 500)
+        assert summary["effective_input_price_per_1m_usd"] == pytest.approx(1.75)
+        assert summary["priced_prompt_tokens"] == 400
+        assert summary["cost_usd"] == pytest.approx(0.0107)
+        priced, unpriced = data["by_provider"]
+        assert priced["cache_hit_rate"] == pytest.approx(0.25)
+        assert priced["effective_input_price_per_1m_usd"] == pytest.approx(1.75)
+        assert unpriced["cache_hit_rate"] == pytest.approx(0.5)
+        assert unpriced["effective_input_price_per_1m_usd"] is None
 
         recent = client.get("/panel/api/usage/recent?limit=10", headers=headers)
         assert recent.status_code == 200
-        assert isinstance(recent.json()["events"], list)
+        unpriced_event, _, cached_event = recent.json()["events"]
+        assert unpriced_event["effective_input_price_per_1m_usd"] is None
+        assert cached_event["cached_tokens"] == 100
+        assert cached_event["cache_hit_rate"] == 1.0
+        assert cached_event["effective_input_price_per_1m_usd"] == 1.0
 
 
 def test_dockerfile_and_compose_exist() -> None:

@@ -5,11 +5,7 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Version](https://img.shields.io/badge/version-0.3.3-blue.svg)](./pyproject.toml)
 
-LLM gateway with **OpenAI-compatible Chat Completions and Models APIs**, built with FastAPI and asyncio.
-
-Point your apps at a single `/v1/chat/completions` endpoint. The gateway routes traffic across providers (OpenAI, Anthropic, DeepSeek, Qwen), fails over when an upstream is unhealthy, and keeps a simple usage/cost ledger in SQLite. OpenAI API compatibility is limited to the endpoints listed under [Compatibility scope](#compatibility-scope) — llm-router is not a drop-in replacement for the full OpenAI API.
-
-Inspired by projects like one-api / new-api, rewritten around asyncio + `httpx.AsyncClient`.
+llm-router is a single-node LLM gateway built with FastAPI. Point your client at one Chat Completions endpoint to route requests to OpenAI, Anthropic, DeepSeek, or Qwen. The gateway handles failover and records token usage and cost in SQLite. See [Compatibility scope](#compatibility-scope) before switching an existing OpenAI client.
 
 ## Features
 
@@ -19,7 +15,7 @@ Inspired by projects like one-api / new-api, rewritten around asyncio + `httpx.A
 - Failover with timeout budget and circuit breaker
 - Tool-call fallback: capability-filtered routing for `tools` / `tool_choice` requests, with structured errors when no tool-capable provider remains
 - Per-key token-bucket rate limiting
-- SQLite usage / cost tracking with price-version snapshots
+- SQLite usage and cost tracking with versioned prices and prompt cache accounting
 - Minimal admin panel at `/panel/`
 - Split health endpoints plus legacy `/health`, optional Prometheus `/metrics`
 - Docker Compose one-command run
@@ -50,86 +46,76 @@ llm-router is **OpenAI-compatible for exactly the following API surface, and not
 
 ## Quick start
 
-### Docker
+Run the gateway with Docker Compose or Python 3.11+. From the repository root, copy `.env.example` to `.env` with `cp .env.example .env` (`Copy-Item .env.example .env` in PowerShell). The example enables development mode and sets `sk-demo-key` for local testing.
+
+### Start the gateway
+
+With Docker Compose:
 
 ```bash
-git clone https://github.com/shu0819-sjy/llm-router.git
-cd llm-router
-cp .env.example .env
-# Set a strong unique LLM_ROUTER_ADMIN_TOKEN (required outside development).
-# For a quick local compose smoke you may set LLM_ROUTER_ENV=development instead.
 docker compose up --build -d
 ```
 
-When the container is up:
-
-- Legacy health: `GET /health` on port `8000`
-- Liveness: `GET /health/live`
-- Readiness: `GET /health/ready`
-- Panel: `/panel/`
-
-```bash
-curl -fsS http://localhost:8000/health
-curl -fsS http://localhost:8000/health/ready
-```
-
-### Development
+Without Docker, create a virtual environment:
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt -r requirements-dev.txt
-cp .env.example .env
 ```
 
-Before starting uvicorn, either:
-
-1. set `LLM_ROUTER_ENV=development` in `.env` (allows the placeholder admin token from `.env.example`), **or**
-2. set a strong unique `LLM_ROUTER_ADMIN_TOKEN` and leave `LLM_ROUTER_ENV` at the default (`production`).
-
-Outside development/test, a strong unique `LLM_ROUTER_ADMIN_TOKEN` is **mandatory** — empty or well-known placeholders are rejected at startup.
+Activate it with `source .venv/bin/activate` in Bash or `.venv\Scripts\Activate.ps1` in PowerShell. Install dependencies and start the gateway:
 
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### Example request
+Check readiness and list the model IDs in the local price catalog. Neither request needs upstream credentials. In PowerShell, use `curl.exe` in place of `curl`.
 
 ```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer sk-demo-key" \
-  -H "Content-Type: application/json" \
+curl -fsS http://localhost:8000/health/ready
+curl -fsS http://localhost:8000/v1/models \
+  -H 'Authorization: Bearer sk-demo-key'
+```
+
+### Send a chat request
+
+Set `DEEPSEEK_API_KEY` in `.env` and restart the gateway. The gateway key in the request authenticates to llm-router; the provider key stays in `.env`.
+
+```bash
+curl -fsS http://localhost:8000/v1/chat/completions \
+  -H 'Authorization: Bearer sk-demo-key' \
+  -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-Demo keys come from `LLM_ROUTER_API_KEYS` in `.env`. Keys created in the panel are stored as hashes in SQLite and survive restarts.
+The panel is at `/panel/`. Before running outside local development, set `LLM_ROUTER_ENV=production`, replace the demo keys, and set a strong, unique `LLM_ROUTER_ADMIN_TOKEN`. Production rejects empty or known placeholder admin tokens.
 
 ## Architecture
 
+Chat requests share authentication, per-key rate limiting, and model/capability routing. The orchestrator skips open circuits and retries eligible failures on the next candidate within its time budget.
+
 ```mermaid
 flowchart LR
-  Client["Client / SDK"] -->|Bearer API key| GW["llm-router"]
-  Panel["Admin panel"] -->|Admin token| GW
-
-  subgraph Core
-    Auth["Auth"]
-    RL["Rate limit"]
-    Route["Router"]
-    FO["Failover + circuit breaker"]
-    DB[("SQLite")]
-  end
-
-  GW --> Auth --> RL --> Route --> FO
-  FO --> DB
-  FO --> OAI["OpenAI"]
-  FO --> CLAUDE["Anthropic"]
-  FO --> DS["DeepSeek"]
-  FO --> QWEN["Qwen"]
+  Client[Client] --> Auth[API key authentication]
+  Auth --> Limit[Per-key rate limiter] --> Route[Model and capability routing]
+  Route --> Failover[Failover and circuit breakers]
+  Failover --> Providers[Provider adapters]
+  Providers --> Result[JSON response or SSE stream]
+  Result --> Ledger[(SQLite usage ledger)]
+  Panel[Admin panel] --> Ledger
 ```
 
-Non-streaming path: authenticate → rate-limit → pick candidates → try providers within the failover budget → record usage → return an OpenAI-shaped response.
+For streaming responses, failover stops at the first valid Server-Sent Events (SSE) `data:` chunk. The gateway keeps the same provider afterward and closes the upstream stream when the client disconnects. See [module boundaries](./docs/ARCHITECTURE.md) for the request path and package responsibilities.
 
-Streaming path: same until the first valid SSE `data:` byte. After that, the stream stays on the chosen upstream; disconnect cancels the upstream request. Usage is recorded when the upstream SSE emits a usage-bearing chunk; otherwise the ledger row is marked `accounting_status=unavailable` and cost is not invented.
+### Cache accounting
+
+The ledger counts cached tokens inside `prompt_tokens`, not in addition to them. It uses the first valid cache count from `usage.cached_tokens`, `usage.prompt_tokens_details.cached_tokens`, or DeepSeek’s `usage.prompt_cache_hit_tokens`, capped at the prompt total. For Anthropic JSON responses, cache reads and writes both count toward the prompt total. Reads use the cache rate, and writes use the ordinary input rate.
+
+For OpenAI-compatible streams, set `stream_options.include_usage` to `true` if the upstream supports it. A stream without a usage report produces an `unavailable` event with no inferred cost. The Anthropic streaming adapter does not report usage.
+
+Pass `cached_input_per_1m_usd` to the Python price store’s `set_price` method to set the cache rate. Omit it to use the ordinary input rate, or pass `0.0` to make cached input free. The ledger saves the price quote and the calculated input cost with each event. Seeded prices are illustrative, not live provider prices.
+
+The admin endpoints `/panel/api/usage` and `/panel/api/usage/recent` report `cached_tokens`, `cache_hit_rate` (cached tokens divided by prompt tokens), and `effective_input_price_per_1m_usd` (input cost divided by priced prompt tokens, multiplied by one million). Summaries weight rates by token count, not request count. Both rates are `0.0` without input; the effective price is `null` when input exists but no price is available.
 
 ## Configuration
 
@@ -179,16 +165,30 @@ Do not commit `.env`.
 
 ## Tests
 
-Default runs execute **unit tests only** (no live upstream network):
+The commands match the configured Ruff, mypy, and pytest CI gates. They use fake providers or local HTTP transports and do not contact live upstream APIs:
 
 ```bash
-pytest --cov=app --cov-report=term-missing
+python -m pytest -q --cov=app --cov-report=term-missing
 ruff check app tests scripts
-mypy app        # hard CI gate
-python scripts/bench_failover.py
+ruff format --check app tests scripts
+mypy app
 ```
 
-The suite targets ≥80% coverage on `app/` and includes an in-process failover micro-benchmark that uses fake upstreams only.
+CI enforces an 80% coverage floor for `app/`. Run `python scripts/bench_failover.py` separately for a synthetic failover benchmark with fake upstreams.
+
+### Local verification
+
+Observed on Windows with Python 3.13.1 (live provider opt-in disabled):
+
+| Command | Result |
+|---------|--------|
+| `python -m pytest -q --cov=app --cov-report=term-missing` | 254 passed, 0 failed, 18 deselected; 90.77% total coverage; one SQLite `ResourceWarning` |
+| `python -m pytest -m integration -q` | 18 skipped, 0 failed, 254 deselected |
+| `ruff check app tests scripts` | Passed with Ruff 0.16.7 |
+| `ruff format --check app tests scripts` | 72 files already formatted |
+| `mypy app` | Passed with no issues in 42 source files |
+
+The local Docker daemon was unavailable, so the container smoke and GitHub Actions jobs were not run as part of this verification.
 
 ### Opt-in live provider integration matrix
 
@@ -226,11 +226,6 @@ Dockerfile           digest-pinned base image
 docker-compose.yml
 .env.example
 ```
-
-## Architecture
-
-Module boundaries (providers / routing / failover / storage / streaming):
-[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
 ## Single-node operations
 

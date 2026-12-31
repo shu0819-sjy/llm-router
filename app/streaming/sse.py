@@ -17,6 +17,7 @@ from app.failover.orchestrator import FailoverExhausted
 from app.failover.retry import classify_upstream_error, is_retryable
 from app.models import ChatRequest
 from app.providers.base import Provider, ProviderError, UpstreamError, UpstreamTimeout
+from app.usage import ReportedUsage, read_usage
 
 logger = logging.getLogger("llm_router.streaming")
 
@@ -53,15 +54,12 @@ def chunk_contains_done(chunk: bytes) -> bool:
     return _DONE_RE.search(chunk) is not None
 
 
-def parse_usage_from_sse_chunk(chunk: bytes) -> dict[str, int] | None:
-    """
-    Extract usage from an OpenAI chat.completion.chunk SSE payload if present.
-    Returns dict with prompt_tokens / completion_tokens / total_tokens or None.
-    """
+def parse_usage_from_sse_chunk(chunk: bytes) -> ReportedUsage | None:
+    """Extract the last usable usage payload from complete SSE data lines."""
     if not chunk or b'"usage"' not in chunk:
         return None
     text = chunk.decode("utf-8", errors="replace")
-    for line in text.splitlines():
+    for line in reversed(text.splitlines()):
         line = line.strip()
         if not line.startswith("data:"):
             continue
@@ -72,16 +70,10 @@ def parse_usage_from_sse_chunk(chunk: bytes) -> dict[str, int] | None:
             obj = json.loads(payload)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
-            usage = obj["usage"]
-            prompt = int(usage.get("prompt_tokens") or 0)
-            completion = int(usage.get("completion_tokens") or 0)
-            total = int(usage.get("total_tokens") or (prompt + completion))
-            return {
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-                "total_tokens": total,
-            }
+        if isinstance(obj, dict):
+            usage = read_usage(obj.get("usage"))
+            if usage is not None:
+                return usage
     return None
 
 
@@ -90,6 +82,7 @@ class StreamUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cached_tokens: int = 0
     accounting_status: AccountingStatus = "unavailable"
     # Lifecycle / latency accounting
     saw_done: bool = False
@@ -98,6 +91,17 @@ class StreamUsage:
     ttfb_ms: float | None = None
     duration_ms: float | None = None
     _started_at: float | None = field(default=None, repr=False)
+
+    @property
+    def reported(self) -> ReportedUsage | None:
+        if self.accounting_status != "actual":
+            return None
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "cached_tokens": self.cached_tokens,
+        }
 
     def mark_started(self, *, clock: Callable[[], float] | None = None) -> None:
         if self._started_at is None:
@@ -136,6 +140,7 @@ class StreamUsage:
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
+            "cached_tokens": self.cached_tokens,
             "accounting_status": self.accounting_status,
             "saw_done": self.saw_done,
             "outcome": self.outcome,
@@ -196,19 +201,38 @@ async def iter_openai_sse_with_usage(
     """
     clock = clock or time.perf_counter
     usage.mark_started(clock=clock)
+    # HTTP chunks can split an SSE line anywhere. Bound the partial line we keep.
+    pending = b""
+    discarding = False
     try:
         async for chunk in chunks:
             if not chunk:
                 continue
             usage.mark_first_byte(clock=clock)
-            if chunk_contains_done(chunk):
-                usage.saw_done = True
-            scraped = parse_usage_from_sse_chunk(chunk)
-            if scraped is not None:
-                usage.prompt_tokens = scraped["prompt_tokens"]
-                usage.completion_tokens = scraped["completion_tokens"]
-                usage.total_tokens = scraped["total_tokens"]
-                usage.accounting_status = "actual"
+            data = chunk
+            if discarding:
+                first_newline = chunk.find(b"\n")
+                if first_newline >= 0:
+                    data = chunk[first_newline + 1 :]
+                    discarding = False
+                else:
+                    data = b""
+            if pending:
+                data = pending + data
+            last_newline = data.rfind(b"\n")
+            if last_newline >= 0:
+                complete = data if last_newline == len(data) - 1 else data[: last_newline + 1]
+                if chunk_contains_done(complete):
+                    usage.saw_done = True
+                scraped = parse_usage_from_sse_chunk(complete)
+                if scraped is not None:
+                    usage.prompt_tokens = scraped["prompt_tokens"]
+                    usage.completion_tokens = scraped["completion_tokens"]
+                    usage.total_tokens = scraped["total_tokens"]
+                    usage.cached_tokens = scraped["cached_tokens"]
+                    usage.accounting_status = "actual"
+            discarding = discarding or len(data) - last_newline - 1 > 64 * 1024
+            pending = b"" if discarding else data[last_newline + 1 :]
             yield chunk
     except Exception as exc:  # noqa: BLE001 — terminate stream cleanly for client
         usage.saw_upstream_error = True
@@ -226,6 +250,7 @@ async def iter_openai_sse_with_usage(
         usage.prompt_tokens = 0
         usage.completion_tokens = 0
         usage.total_tokens = 0
+        usage.cached_tokens = 0
 
 
 async def stream_chat_with_failover(

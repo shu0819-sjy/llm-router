@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import is_development_mode
 from app.config import UnsafeProviderUrlError, validate_provider_base_url
+from app.db.cost import usage_rates
 from app.db.database import hash_api_key, utc_now_iso
 from app.metrics.request_id import request_id_from_request
 from app.models import ApiKeyRecord
@@ -309,25 +310,21 @@ async def usage_summary(
         clauses.append("created_at <= ?")
         params.append(to_ts)
     where = " AND ".join(clauses)
-    row = await db.fetchone(
-        f"""
-        SELECT
-            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-            COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-            COALESCE(SUM(total_tokens), 0) AS total_tokens,
-            COALESCE(SUM(cost_usd), 0) AS cost_usd,
-            COUNT(*) AS requests
-        FROM usage_events
-        WHERE {where}
-        """,
-        params,
-    )
+    totals = """
+        COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+        COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+        COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+        COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+        SUM(input_cost_usd) AS input_cost_usd,
+        COALESCE(SUM(CASE WHEN input_cost_usd IS NOT NULL THEN prompt_tokens END), 0)
+            AS priced_prompt_tokens,
+        COUNT(*) AS requests
+    """
+    row = await db.fetchone(f"SELECT {totals} FROM usage_events WHERE {where}", params)
     by_provider = await db.fetchall(
         f"""
-        SELECT provider_id,
-               COALESCE(SUM(total_tokens), 0) AS total_tokens,
-               COALESCE(SUM(cost_usd), 0) AS cost_usd,
-               COUNT(*) AS requests
+        SELECT provider_id, {totals}
         FROM usage_events
         WHERE {where}
         GROUP BY provider_id
@@ -335,15 +332,22 @@ async def usage_summary(
         """,
         params,
     )
+
+    def with_rates(row: dict[str, Any]) -> dict[str, Any]:
+        row.update(
+            usage_rates(
+                row["prompt_tokens"],
+                row["cached_tokens"],
+                row["input_cost_usd"],
+                priced_prompt_tokens=row["priced_prompt_tokens"],
+            )
+        )
+        return row
+
+    assert row is not None  # aggregate SELECT always returns a row, even for an empty table
     return {
-        "summary": {
-            "prompt_tokens": int(row["prompt_tokens"]) if row else 0,
-            "completion_tokens": int(row["completion_tokens"]) if row else 0,
-            "total_tokens": int(row["total_tokens"]) if row else 0,
-            "cost_usd": float(row["cost_usd"]) if row else 0.0,
-            "requests": int(row["requests"]) if row else 0,
-        },
-        "by_provider": [dict(r) for r in by_provider],
+        "summary": with_rates(dict(row)),
+        "by_provider": [with_rates(dict(provider)) for provider in by_provider],
     }
 
 

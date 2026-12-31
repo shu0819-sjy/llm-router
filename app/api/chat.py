@@ -28,6 +28,7 @@ from app.streaming.sse import (
     iter_openai_sse_with_usage,
     stream_chat_with_failover,
 )
+from app.usage import ReportedUsage, read_usage
 
 router = APIRouter(
     prefix="/v1",
@@ -197,10 +198,9 @@ async def _record_usage(
     api_key: ApiKeyRecord,
     provider_id: str,
     model: str,
-    response: dict[str, Any] | None,
+    usage: ReportedUsage | None,
     latency_ms: float,
     status: str,
-    accounting_status: str = "actual",
     request_id: str | None = None,
     ttfb_ms: float | None = None,
 ) -> None:
@@ -210,12 +210,8 @@ async def _record_usage(
     metrics = getattr(request.app.state, "metrics", None)
     if ledger is None:
         return
-    usage = (response or {}).get("usage") or {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    if accounting_status == "unavailable":
-        prompt = 0
-        completion = 0
+    prompt = usage["prompt_tokens"] if usage else 0
+    completion = usage["completion_tokens"] if usage else 0
     api_key_id = api_key.id
     if api_key_id is None:
         key_port = getattr(storage, "api_keys", None) if storage is not None else None
@@ -231,10 +227,11 @@ async def _record_usage(
         model=model,
         prompt_tokens=prompt,
         completion_tokens=completion,
+        cached_tokens=usage["cached_tokens"] if usage else 0,
         latency_ms=int(latency_ms),
         status=status,
         request_id=rid,
-        accounting_status=accounting_status,
+        accounting_status="actual" if usage is not None else "unavailable",
         ttfb_ms=ttfb_arg,
     )
     if metrics is not None:
@@ -333,10 +330,9 @@ async def chat_completions(
                 api_key=api_key,
                 provider_id=decision.primary.id if decision.primary else "none",
                 model=body.model,
-                response=None,
+                usage=None,
                 latency_ms=0,
                 status="error",
-                accounting_status="unavailable",
                 request_id=request_id,
             )
             # attempts retained server-side (exc.attempts) for metrics/logs only.
@@ -390,17 +386,9 @@ async def chat_completions(
                         api_key=api_key,
                         provider_id=started.provider_id,
                         model=body.model,
-                        response={
-                            "id": request_id,
-                            "usage": {
-                                "prompt_tokens": started.usage.prompt_tokens,
-                                "completion_tokens": started.usage.completion_tokens,
-                                "total_tokens": started.usage.total_tokens,
-                            },
-                        },
+                        usage=started.usage.reported,
                         latency_ms=_as_latency_ms(started.usage.duration_ms, saw_bytes=saw_bytes),
                         status=started.usage.outcome,
-                        accounting_status=started.usage.accounting_status,
                         request_id=request_id,
                         ttfb_ms=_as_latency_ms(started.usage.ttfb_ms, saw_bytes=saw_bytes),
                     ),
@@ -430,10 +418,9 @@ async def chat_completions(
             api_key=api_key,
             provider_id=decision.primary.id if decision.primary else "none",
             model=body.model,
-            response=None,
+            usage=None,
             latency_ms=0,
             status="error",
-            accounting_status="unavailable",
             request_id=request_id,
         )
         # attempts retained server-side (exc.attempts) for metrics/logs only.
@@ -456,21 +443,14 @@ async def chat_completions(
 
     response = dict(result.response)
     response.setdefault("id", response.get("id") or "chatcmpl-local")
-    usage_obj = response.get("usage") or {}
-    has_usage = bool(
-        usage_obj.get("total_tokens")
-        or usage_obj.get("prompt_tokens")
-        or usage_obj.get("completion_tokens")
-    )
     await _record_usage(
         request,
         api_key=api_key,
         provider_id=result.provider_id,
         model=body.model,
-        response=response,
+        usage=read_usage(response.get("usage")),
         latency_ms=result.elapsed_ms,
         status="ok" if len(result.attempts) <= 1 else "failover",
-        accounting_status="actual" if has_usage else "unavailable",
         request_id=request_id,
     )
 

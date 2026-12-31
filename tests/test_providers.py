@@ -124,7 +124,12 @@ async def test_claude_maps_messages_to_openai_shape() -> None:
                 "content": [{"type": "text", "text": "bonjour"}],
                 "model": "claude-3-5-sonnet-latest",
                 "stop_reason": "end_turn",
-                "usage": {"input_tokens": 10, "output_tokens": 3},
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 3,
+                    "cache_read_input_tokens": 4,
+                    "cache_creation_input_tokens": 2,
+                },
             },
         )
 
@@ -140,8 +145,10 @@ async def test_claude_maps_messages_to_openai_shape() -> None:
     result = await provider.chat(req, timeout_ms=300)
     assert result["object"] == "chat.completion"
     assert result["choices"][0]["message"]["content"] == "bonjour"
-    assert result["usage"]["prompt_tokens"] == 10
+    assert result["usage"]["prompt_tokens"] == 16
     assert result["usage"]["completion_tokens"] == 3
+    assert result["usage"]["total_tokens"] == 19
+    assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 4
     assert provider.supports_model("claude-3-opus")
     await provider.aclose()
 

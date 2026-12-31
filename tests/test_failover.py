@@ -52,6 +52,20 @@ def test_circuit_breaker_half_open_failure_reopens(fake_clock: FakeClock) -> Non
     assert cb.allow_request() is True
     cb.record_failure()
     assert cb.state == CircuitState.OPEN
+    fake_clock.advance(4.0)
+    assert not cb.allow_request()
+    fake_clock.advance(1.0)
+    assert cb.allow_request()
+
+
+def test_circuit_breaker_requires_consecutive_failures(fake_clock: FakeClock) -> None:
+    cb = CircuitBreaker(failure_threshold=2, clock=fake_clock)
+    cb.record_failure()
+    cb.record_success()
+    cb.record_failure()
+    assert cb.state is CircuitState.CLOSED
+    cb.record_failure()
+    assert cb.state is CircuitState.OPEN
 
 
 @pytest.mark.asyncio
@@ -145,6 +159,30 @@ async def test_failover_budget_exhausted(fake_clock: FakeClock) -> None:
     assert ei.value.attempts
     # Wall under budget accounting via fake clock (~0.6 but break after budget)
     assert fake_clock.now - 1000.0 >= 0.3
+
+
+@pytest.mark.parametrize("status", [408, 429])
+async def test_failover_caps_second_attempt_timeout_to_remaining_budget(status: int) -> None:
+    clock = FakeClock(start=0.0)
+    primary = FakeProvider(
+        "deepseek",
+        ["deepseek-"],
+        fail_times=1,
+        fail_with=UpstreamError("retryable", status_code=status),
+        clock=clock,
+        delay_s=0.125,
+    )
+    secondary = FakeProvider("backup", ["deepseek-"])
+    orchestrator = FailoverOrchestrator(
+        breakers=CircuitBreakerRegistry(clock=clock),
+        default_timeout_ms=200,
+        failover_budget_ms=250,
+        clock=clock,
+    )
+    result = await orchestrator.chat(_req(), [primary, secondary])
+    assert result.provider_id == "backup"
+    assert result.attempts[0]["retry_reason"] == f"http_{status}"
+    assert result.attempts[1]["timeout_ms"] == 125
 
 
 def test_key_router_forced_provider_and_prefix(test_settings) -> None:
